@@ -1,0 +1,469 @@
+import * from math;
+
+import * from ndarray;
+
+import * from activation;
+import * from affine;
+import * from normalization;
+import * from perceptron;
+
+import * from cell;
+import * from recurrent_layer;
+
+import * from slot_initialization;
+import * from slot_competition;
+import * from slot_refinement;
+import * from slot_attention;
+import * from multi_head_slot_attention;
+import * from slot_decoding;
+import * from adaptive_slot_selection;
+
+import { ArgumentException, LengthException } from exception;
+
+void main() {
+    competitionChecks();
+    weightedMeanChecks();
+    refinementChecks();
+    initializationChecks();
+    groupingChecks();
+    multiHeadChecks();
+    decodingChecks();
+    selectionChecks();
+    guardChecks();
+}
+
+// The competition gives every position to the slots and every slot its
+// share of the positions.
+void competitionChecks() {
+    float64[][] keys = [[1.0, 0.0], [0.0, 1.0]];
+    float64[][] queries = [[1.0, 0.0], [0.0, 1.0]];
+
+    float64[][] scores = slotScores(keys, queries, 1.0);
+    printline("overlaps: " + scores[0][0] + ", " + scores[0][1] + ", " + scores[1][0] + ", " + scores[1][1]);
+    requireClose(scores[0][0], 1.0, 1e-12, "the overlap of a key with the slot that matches it");
+    requireClose(scores[0][1], 0.0, 1e-12, "the overlap of a key with the slot that does not match it");
+
+    // The factor scales every overlap.
+    float64[][] scaled = slotScores(keys, queries, 0.5);
+    requireClose(scaled[0][0], 0.5, 1e-12, "the scaled overlap");
+
+    // The shares of one position add up to one over the slots.
+    float64[][] shares = competitionShares(scores);
+    printline("shares of the first position: " + shares[0][0] + ", " + shares[0][1]);
+    requireClose(shares[0][0] + shares[0][1], 1.0, 1e-12, "the shares of one position add up to one");
+    requireClose(shares[0][0], 0.7310585786300049, 1e-12, "the share of the slot that matches the position");
+    requireClose(shares[1][1], 0.7310585786300049, 1e-12, "the share of the slot that matches the second position");
+
+    // The small number is added to every share before the total is taken, so
+    // the weights of one slot are not the shares of that slot.
+    float64[][] weights = competitionWeights(shares, 0.1);
+    printline("weights of the first slot: " + weights[0][0] + ", " + weights[1][0]);
+    requireClose(weights[0][0], 0.8310585786300049 / 1.2, 1e-12, "the weight of the first slot at the first position");
+    requireClose(weights[1][0], 0.3689414213699951 / 1.2, 1e-12, "the weight of the first slot at the second position");
+    requireClose(weights[0][0] + weights[1][0], 1.0, 1e-12, "the weights of one slot add up to one");
+
+    // The small number gives a slot a share of a position it did not win.
+    float64[][] contest = competitionShares([[10.0, 0.0], [0.0, 10.0]]);
+    float64[][] spread = competitionWeights(contest, 0.25);
+    float64 total = contest[0][0] + 0.25 + contest[1][0] + 0.25;
+    printline("the weight of a slot at the position it did not win: " + spread[1][0]);
+    requireClose(spread[0][0], (contest[0][0] + 0.25) / total, 1e-12, "the weight of the first slot at the position it won");
+    requireClose(spread[1][0], (contest[1][0] + 0.25) / total, 1e-12, "the weight of the first slot at the position it did not win");
+    requireClose(spread[0][0] + spread[1][0], 1.0, 1e-12, "the weights of one slot add up to one");
+
+    // Without the small number the position a slot did not win is worth
+    // almost nothing.
+    float64[][] sharp = competitionWeights(contest, 1e-12);
+    printline("the same weight without the small number: " + sharp[1][0]);
+    requireTrue(sharp[1][0] < 1e-3, "without the small number a position a slot did not win is worth almost nothing");
+
+    // The shares of a position, taken from the weights.
+    float64[] atFirst = slotSharesAt(weights, 0);
+    requireClose(atFirst[0] + atFirst[1], 1.0, 1e-12, "the shares of one position add up to one");
+}
+
+// The update of a slot is the weighted mean of the values.
+void weightedMeanChecks() {
+    float64[][] values = [[2.0], [4.0]];
+    float64[][] weights = [[0.6925488155250041, 0.3074511844749959], [0.3074511844749959, 0.6925488155250041]];
+
+    float64[][] means = slotWeightedMeans(values, weights);
+    printline("the means of the slots: " + means[0][0] + ", " + means[1][0]);
+    requireClose(means[0][0], 0.6925488155250041 * 2.0 + 0.3074511844749959 * 4.0, 1e-12, "the mean of the first slot");
+    requireClose(means[1][0], 0.3074511844749959 * 2.0 + 0.6925488155250041 * 4.0, 1e-12, "the mean of the second slot");
+
+    // A slot that takes everything gets that value, and a slot that takes
+    // nothing gets zero.
+    float64[][] single = slotWeightedMeans([[7.0]], [[1.0]]);
+    requireClose(single[0][0], 7.0, 1e-12, "the mean of the only slot");
+    float64[][] none = slotWeightedMeans([[7.0]], [[0.0]]);
+    requireClose(none[0][0], 0.0, 1e-12, "the mean of a slot that takes nothing");
+}
+
+// The refinement runs the cell first and the correction after it.
+void refinementChecks() {
+    float64[][] previous = [[1.0, 2.0], [3.0, 4.0]];
+    float64[][] updates = [[0.0, 0.0], [0.0, 0.0]];
+
+    // A cell whose weights are all zero reads a half of the slot it had and
+    // nothing of the update.
+    RecurrentLayer plain = new RecurrentLayer(2, 2, CellKind.Update);
+    float64[][] half = refineSlots(previous, updates, plain, new LayerNormalization(2), plainCorrection());
+    printline("the slots after a cell that keeps half: " + half[0][0] + ", " + half[0][1]);
+    requireClose(half[0][0], 0.5, 1e-12, "the first component of the first slot");
+    requireClose(half[0][1], 1.0, 1e-12, "the second component of the first slot");
+    requireClose(half[1][0], 1.5, 1e-12, "the first component of the second slot");
+    requireClose(half[1][1], 2.0, 1e-12, "the second component of the second slot");
+
+    // A cell whose update gate is wide open keeps the slot it had.
+    RecurrentLayer open = new RecurrentLayer(2, 2, CellKind.Update);
+    open.setInputWeights(gateWeights(9.0, 0.0));
+    float64[][] kept = refineSlots(previous, [[1.0, 1.0], [1.0, 1.0]], open, new LayerNormalization(2), plainCorrection());
+    printline("the slots after a cell that keeps everything: " + kept[0][0] + ", " + kept[0][1]);
+    requireClose(kept[0][0], 1.0, 1e-6, "the first component of the first slot");
+    requireClose(kept[1][1], 4.0, 1e-6, "the second component of the second slot");
+
+    // A cell whose update gate is shut reads the update.
+    RecurrentLayer shut = new RecurrentLayer(2, 2, CellKind.Update);
+    shut.setInputWeights(gateWeights(-9.0, 1.0));
+    float64[][] taken = refineSlots(previous, [[1.0, 1.0], [1.0, 1.0]], shut, new LayerNormalization(2), plainCorrection());
+    printline("the slots after a cell that takes the update: " + taken[0][0]);
+    requireClose(taken[0][0], hyperbolicTangent(2.0), 1e-6, "the first component of the first slot");
+    requireClose(taken[1][1], hyperbolicTangent(2.0), 1e-6, "the second component of the second slot");
+
+    // The correction is added after the cell.
+    RecurrentLayer plainAgain = new RecurrentLayer(2, 2, CellKind.Update);
+    PerceptronLayer[] correction = plainCorrection();
+    correction[0].transform().setWeight(0, 0, -1.0);
+    correction[0].transform().setWeight(1, 1, 1.0);
+    correction[1].transform().setWeight(0, 0, 1.0);
+    correction[1].transform().setWeight(1, 1, 1.0);
+    float64[][] corrected = refineSlots(previous, updates, plainAgain, new LayerNormalization(2), correction);
+    float64 average = 0.75;
+    float64 deviation = math.sqrt(0.0625 + 1e-5);
+    printline("the slots after the correction: " + corrected[0][0] + ", " + corrected[0][1]);
+    requireClose(corrected[0][0], 0.5 + (average - 0.5) / deviation, 1e-9, "the first component of the first slot");
+    requireClose(corrected[0][1], 1.0 + (1.0 - average) / deviation, 1e-9, "the second component of the first slot");
+}
+
+// The first slots are a draw around a mean.
+void initializationChecks() {
+    SlotInitialization plain = new SlotInitialization(3);
+    requireTrue(plain.size() == 3, "the initialization holds one entry per component");
+    requireClose(plain.meanValues()[0], 0.0, 1e-15, "the mean of the initialization starts at zero");
+    requireClose(plain.deviationValues()[0], 1.0, 1e-15, "the width of the initialization starts at one");
+
+    SlotInitialization placed = new SlotInitialization(2, 1.0, math.ln(2.0));
+    printline("the width of the initialization: " + placed.deviationValues()[0]);
+    requireClose(placed.deviationValues()[0], 2.0, 1e-12, "the width of the initialization is the exponential of its logarithm");
+    requireClose(placed.meanValues()[1], 1.0, 1e-15, "the mean of the initialization");
+
+    // The same seed draws the same slots.
+    float64[][] first = placed.draw(3, new RandomSource(11));
+    float64[][] second = placed.draw(3, new RandomSource(11));
+    printline("the first drawn slot: " + first[0][0] + ", " + first[0][1]);
+    requireClose(first[0][0], second[0][0], 1e-15, "the same seed draws the same slot");
+    requireClose(first[2][1], second[2][1], 1e-15, "the same seed draws the same slot");
+    requireTrue(first.length == 3, "the draw holds one vector per slot");
+    requireTrue(first[0].length == 2, "the drawn slot holds one component per component of the initialization");
+
+    // A width of almost nothing leaves the mean.
+    SlotInitialization exact = new SlotInitialization(2, 3.0, -50.0);
+    exact.setMean([3.0, -1.0]);
+    float64[][] drawn = exact.draw(2, new RandomSource(5));
+    printline("the slot of a draw with almost no width: " + drawn[0][0]);
+    requireClose(drawn[0][0], 3.0, 1e-9, "the drawn slot sits at the mean");
+    requireClose(drawn[0][1], -1.0, 1e-9, "the drawn slot sits at the mean");
+}
+
+// The grouping answers one slot per slot and the shares of the last round.
+void groupingChecks() {
+    SlotAttention attention = new SlotAttention(2, 2, 1, 2, 1e-8);
+    attention.initialization().setMean([1.0, 0.0]);
+    attention.initialization().setLogDeviation([-50.0, -50.0]);
+    setIdentity(attention.queryProjection());
+    setIdentity(attention.keyProjection());
+    setIdentity(attention.valueProjection());
+
+    float64[][] inputs = [[1.0, 0.0], [0.0, 0.0]];
+    SlotGrouping grouping = attention.group(inputs, new RandomSource(3));
+    float64[][] slots = grouping.slots;
+    float64[][] shares = grouping.shares;
+    float64[][] weights = grouping.weights;
+    printline("the slots of the grouping: " + slots[0][0] + ", " + slots[0][1]);
+    requireTrue(grouping.slotCount() == 2, "the grouping answers one slot per slot");
+    requireTrue(grouping.positionCount() == 2, "the grouping covers every position");
+    requireTrue(slots[0].length == 2, "the slot holds one component per component of the grouping");
+
+    // A cell whose weights are all zero keeps half of the slot, and the
+    // correction adds nothing.
+    requireClose(slots[0][0], 0.5, 1e-9, "the first component of the first slot");
+    requireClose(slots[0][1], 0.0, 1e-9, "the second component of the first slot");
+    requireClose(slots[1][0], 0.5, 1e-9, "the first component of the second slot");
+
+    // The shares of one position add up to one over the slots, and the
+    // weights of one slot add up to one over the positions.
+    requireClose(shares[0][0] + shares[0][1], 1.0, 1e-9, "the shares of one position add up to one");
+    requireClose(weights[0][0] + weights[1][0], 1.0, 1e-9, "the weights of one slot add up to one");
+    requireClose(grouping.shareAt(0, 0), shares[0][0], 1e-15, "the share of one slot at one position");
+    requireClose(grouping.weightAt(1, 0), weights[1][0], 1e-15, "the weight of one slot over one position");
+
+    // The same seed gives the same grouping, and another seed gives another
+    // one.
+    SlotAttention seeded = seededSlotAttention(3, 4, 2, 6, new RandomSource(19));
+    SlotGrouping firstRun = seeded.group([[1.0, 2.0, 3.0, 4.0], [0.0, 1.0, 0.0, 1.0]], new RandomSource(23));
+    SlotGrouping secondRun = seeded.group([[1.0, 2.0, 3.0, 4.0], [0.0, 1.0, 0.0, 1.0]], new RandomSource(23));
+    float64[][] firstSlots = firstRun.slots;
+    float64[][] secondSlots = secondRun.slots;
+    printline("the first slot of the seeded grouping: " + firstSlots[0][0]);
+    requireClose(firstSlots[0][0], secondSlots[0][0], 1e-12, "the same seed gives the same grouping");
+    requireTrue(firstRun.slotCount() == 3, "the seeded grouping answers one slot per slot");
+    requireTrue(firstSlots[0].length == 4, "the slot of the seeded grouping holds the components of the grouping");
+    requireTrue(firstRun.positionCount() == 2, "the seeded grouping covers every position");
+
+    // The scales of the grouping follow the width of a slot.
+    requireClose(seeded.scale(), math.pow(4.0, -0.5), 1e-12, "the scale of the grouping");
+    requireClose(seeded.epsilon(), 1e-8, 1e-20, "the small number of the grouping");
+}
+
+// The grouping with several heads runs the competition in every head.
+void multiHeadChecks() {
+    MultiHeadSlotAttention attention = seededMultiHeadSlotAttention(3, 4, 2, 2, 2, 6, new RandomSource(29));
+    float64[][] inputs = [[1.0, 2.0, 3.0, 4.0], [0.0, 1.0, 0.0, 1.0], [2.0, 0.0, 1.0, 1.0]];
+
+    SlotGrouping separate = attention.group(inputs, new RandomSource(31));
+    float64[][] separateSlots = separate.slots;
+    float64[][] separateShares = separate.shares;
+    float64[][] separateWeights = separate.weights;
+    printline("the first slot of the multi-head grouping: " + separateSlots[0][0]);
+    requireTrue(separate.slotCount() == 3, "the multi-head grouping answers one slot per slot");
+    requireTrue(separate.positionCount() == 3, "the multi-head grouping covers every position");
+    requireTrue(separateSlots[0].length == 4, "the slot of the multi-head grouping holds the components of the grouping");
+    requireClose(separateShares[0][0] + separateShares[0][1] + separateShares[0][2], 1.0, 1e-9, "the shares of one position add up to one");
+    requireClose(separateWeights[0][0] + separateWeights[1][0] + separateWeights[2][0], 1.0, 1e-9, "the weights of one slot add up to one");
+
+    // The same seed gives the same grouping.
+    SlotGrouping again = attention.group(inputs, new RandomSource(31));
+    float64[][] againSlots = again.slots;
+    requireClose(separateSlots[1][2], againSlots[1][2], 1e-12, "the same seed gives the same multi-head grouping");
+
+    // The heads may compete together instead of one head at a time.
+    attention.setCompetition(HeadCompetitionKind.Joint);
+    requireTrue(attention.competition() == HeadCompetitionKind.Joint, "the way the heads compete is remembered");
+    SlotGrouping joint = attention.group(inputs, new RandomSource(31));
+    float64[][] jointSlots = joint.slots;
+    float64[][] jointShares = joint.shares;
+    float64[][] jointWeights = joint.weights;
+    printline("the first slot of the joint grouping: " + jointSlots[0][0]);
+    requireTrue(joint.slotCount() == 3, "the joint grouping answers one slot per slot");
+    requireClose(jointShares[0][0] + jointShares[0][1] + jointShares[0][2], 1.0, 1e-9, "the shares of one position add up to one over the slots");
+    requireClose(jointWeights[0][0] + jointWeights[1][0] + jointWeights[2][0], 1.0, 1e-9, "the weights of one slot add up to one");
+
+    // The width of the projections is the width of every head added up.
+    requireTrue(attention.innerSize() == 4, "the width of the projections");
+    requireClose(attention.scale(), math.pow(2.0, -0.5), 1e-12, "the scale of the multi-head grouping follows the width of one head");
+}
+
+// The slots are spread over a grid, the masks are shared out over the slots
+// and the reconstructions are mixed.
+void decodingChecks() {
+    SlotGrid grid = new SlotGrid([[1.0, 2.0], [3.0, 4.0]], 2, 3);
+    printline("the positions of the grid: " + grid.positionCount());
+    requireTrue(grid.positionCount() == 6, "the grid holds one position per cell");
+    requireTrue(grid.slotCount() == 2, "the grid holds one description per slot");
+    requireTrue(grid.componentCount() == 2, "the description of a slot holds the components of the slot");
+    requireClose(grid.slotAt(0, 0)[0], 1.0, 1e-15, "the description of the first slot");
+    requireClose(grid.slotAt(5, 1)[1], 4.0, 1e-15, "the description of the second slot");
+
+    // The masks of one position are shared out over the slots.
+    float64[][] masks = normalizeMasksOverSlots([[0.0, 1.0], [1.0, 0.0]]);
+    printline("the masks of the first position: " + masks[0][0] + ", " + masks[1][0]);
+    requireClose(masks[0][0] + masks[1][0], 1.0, 1e-12, "the masks of one position add up to one");
+    requireClose(masks[0][0], 0.2689414213699951, 1e-12, "the mask of the first slot at the first position");
+    requireClose(masks[1][1], 0.2689414213699951, 1e-12, "the mask of the second slot at the second position");
+
+    // The mixture of the reconstructions.
+    float64[] mixture = combineSlotReconstructions([[1.0, 2.0], [3.0, 4.0]], [[0.25, 0.5], [0.75, 0.5]], 1);
+    printline("the mixture of the reconstructions: " + mixture[0] + ", " + mixture[1]);
+    requireClose(mixture[0], 2.5, 1e-12, "the mixture of the first position");
+    requireClose(mixture[1], 3.0, 1e-12, "the mixture of the second position");
+
+    // A position that belongs to one slot alone is answered by that slot.
+    float64[] alone = combineSlotReconstructions([[1.0], [3.0]], [[0.0], [1.0]], 1);
+    requireClose(alone[0], 3.0, 1e-12, "the mixture of a position that one slot holds");
+}
+
+// The decision to keep a slot is read from the slot itself.
+void selectionChecks() {
+    SlotSelection selection = new SlotSelection(2, 1.0);
+    float64[][] slots = [[1.0, 2.0], [3.0, 4.0]];
+
+    float64[][] scores = selection.keepScores(slots);
+    printline("the scores of the decision: " + scores[0][0] + ", " + scores[0][1]);
+    requireTrue(scores.length == 2, "the decision holds two numbers per slot");
+    requireTrue(scores[0].length == 2, "the decision holds a score of dropping and a score of keeping");
+
+    // Two numbers that are the same leave the decision even.
+    float64[] even = selection.keepProbabilities(slots);
+    printline("the share of keeping of an even decision: " + even[0]);
+    requireClose(even[0], 0.5, 1e-12, "the share of keeping of an even decision");
+    requireClose(even[1], 0.5, 1e-12, "the share of keeping of an even decision");
+
+    // A clear answer is a share of one.
+    selection.keepProjection().setWeight(1, 0, 1000.0);
+    float64[] clear = selection.keepProbabilities(slots);
+    printline("the share of keeping of a clear decision: " + clear[0]);
+    requireClose(clear[0], 1.0, 1e-12, "the share of keeping of a clear decision");
+
+    // The decision is drawn, so it is one or zero.
+    float64[] flags = selection.sampleKeepFlags(slots, new RandomSource(7));
+    printline("the decision of the first slot: " + flags[0]);
+    requireTrue(flags.length == 2, "the decision holds one answer per slot");
+    requireTrue(flags[0] == 0.0 || flags[0] == 1.0, "the decision of a slot is one or zero");
+    requireClose(flags[0], 1.0, 1e-15, "the decision of a clear slot keeps the slot");
+
+    // The slots that were kept are the slots of the decisions that kept.
+    float64[][] kept = selection.selectSlots(slots, new RandomSource(7));
+    printline("the slots that were kept: " + kept.length);
+    requireTrue(kept.length == 2, "both slots are kept when both are clear");
+}
+
+// The grouping refuses what it cannot answer.
+void guardChecks() {
+    bool refused = false;
+    try {
+        new SlotAttention(0, 4, 2, 6);
+    } catch (ArgumentException e) {
+        refused = true;
+        printline("slot count refused: " + e.message);
+    }
+    requireTrue(refused, "a grouping without slots is refused");
+
+    refused = false;
+    try {
+        new SlotAttention(2, 4, 0, 6);
+    } catch (ArgumentException e) {
+        refused = true;
+        printline("round count refused: " + e.message);
+    }
+    requireTrue(refused, "a grouping without rounds is refused");
+
+    refused = false;
+    try {
+        competitionWeights([[1.0]], 0.0);
+    } catch (ArgumentException e) {
+        refused = true;
+        printline("small number refused: " + e.message);
+    }
+    requireTrue(refused, "a competition without a positive small number is refused");
+
+    refused = false;
+    try {
+        slotScores([[1.0, 2.0]], [[1.0]], 1.0);
+    } catch (LengthException e) {
+        refused = true;
+        printline("key width refused: " + e.message);
+    }
+    requireTrue(refused, "a key of the wrong width is refused");
+
+    refused = false;
+    try {
+        new SlotAttention(2, 4, 2, 6).group([[1.0, 2.0]], new RandomSource(1));
+    } catch (LengthException e) {
+        refused = true;
+        printline("input width refused: " + e.message);
+    }
+    requireTrue(refused, "an input of the wrong width is refused");
+
+    refused = false;
+    try {
+        normalizeMasksOverSlots([[0.0, 1.0], [1.0]]);
+    } catch (LengthException e) {
+        refused = true;
+        printline("mask width refused: " + e.message);
+    }
+    requireTrue(refused, "masks of different lengths are refused");
+
+    refused = false;
+    try {
+        combineSlotReconstructions([[1.0]], [[1.0], [1.0]], 1);
+    } catch (LengthException e) {
+        refused = true;
+        printline("reconstruction width refused: " + e.message);
+    }
+    requireTrue(refused, "reconstructions and masks of different lengths are refused");
+
+    refused = false;
+    try {
+        new SlotGrid([[1.0]], 0, 2);
+    } catch (ArgumentException e) {
+        refused = true;
+        printline("grid size refused: " + e.message);
+    }
+    requireTrue(refused, "a grid without a width is refused");
+
+    refused = false;
+    try {
+        new SlotSelection(2, 0.0);
+    } catch (ArgumentException e) {
+        refused = true;
+        printline("temperature refused: " + e.message);
+    }
+    requireTrue(refused, "a decision without a positive temperature is refused");
+}
+
+// The correction of the slots, with weights that add nothing.
+PerceptronLayer[] plainCorrection() {
+    PerceptronLayer[] layers = [];
+    layers.add(new PerceptronLayer(2, 2, ScalarActivation.Relu));
+    layers.add(new PerceptronLayer(2, 2, ScalarActivation.Identity));
+    return layers;
+}
+
+// The weights of a cell whose update gate answers the given number.
+//
+// The rows of the weights of a cell are ordered reset, update and candidate,
+// and every gate holds one row of numbers for every channel. The reset and
+// the update rows are set to the given number, and the candidate rows are
+// set to the given second number.
+Matrix gateWeights(float64 gate, float64 candidate) {
+    Matrix weights = new Matrix(6, 2);
+    for (int channel = 0; channel < 2; channel++) {
+        for (int column = 0; column < 2; column++) {
+            weights.set(2 + channel, column, gate);
+            weights.set(4 + channel, column, candidate);
+        }
+    }
+    return weights;
+}
+
+// The transform that leaves a vector as it is.
+void setIdentity(AffineLayer layer) {
+    for (int row = 0; row < layer.outputSize(); row++) {
+        for (int column = 0; column < layer.inputSize(); column++) {
+            if (row == column) {
+                layer.setWeight(row, column, 1.0);
+            } else {
+                layer.setWeight(row, column, 0.0);
+            }
+        }
+    }
+}
+
+void requireClose(float64 actual, float64 expected, float64 tolerance, string description) {
+    float64 difference = actual - expected;
+    if (difference < 0.0) {
+        difference = -difference;
+    }
+    if (difference > tolerance) {
+        printline("FAIL: " + description + " expected " + expected + " but got " + actual);
+        throw description;
+    }
+}
+
+void requireTrue(bool condition, string description) {
+    if (!condition) {
+        printline("FAIL: " + description);
+        throw description;
+    }
+}

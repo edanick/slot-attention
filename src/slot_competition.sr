@@ -1,0 +1,210 @@
+mod export slot_competition;
+
+import * from ndarray;
+
+import { ArgumentException, LengthException } from exception;
+
+// The competition between the slots over the inputs.
+//
+// Every input position compares itself with every slot, and the comparison is
+// the overlap of the two vectors scaled by a factor. The overlaps of one
+// position are turned into shares over the slots, so the slots compete for
+// that position: a position that one slot matches well is taken away from
+// the others.
+//
+// The shares are then spread over the positions, so every slot holds a
+// distribution over the positions. A small number is added to every share
+// before the total is taken, so a slot that no position prefers still holds
+// a share instead of nothing.
+//
+// The result answers, for every position, the weight of every slot. The
+// weights of one slot add up to one.
+//
+// The two normalizations are the whole of the competition, and they run in
+// this order. The first one is taken over the slots, so it is the one that
+// makes the slots compete. The second one is taken over the positions, so it
+// gives every slot a distribution of its own. Reversing the two gives a
+// different operator, and a caller who wants that one calls the two
+// normalizations itself.
+//
+// The two normalizations answer two different questions, and both answers
+// are worth keeping. The share of a position over the slots says how much
+// that position belongs to each slot; it is the mask of the grouping. The
+// weight of a slot over the positions says how much of every position that
+// slot took; it is what the update of the slot is built from.
+public float64[][] slotScores(float64[][] keys, float64[][] queries, float64 scale) {
+    int inputCount = keys.length;
+    int slotCount = queries.length;
+    if (inputCount == 0) {
+        return [];
+    }
+    int width = keys[0].length;
+    for (int position = 0; position < inputCount; position++) {
+        if (keys[position].length != width) {
+            throw new LengthException("the keys hold " + keys[position].length + " components at position " + position + " and " + width + " elsewhere");
+        }
+    }
+    for (int slot = 0; slot < slotCount; slot++) {
+        if (queries[slot].length != width) {
+            throw new LengthException("the queries hold " + queries[slot].length + " components at slot " + slot + " and " + width + " elsewhere");
+        }
+    }
+    float64[][] scores = [];
+    for (int position = 0; position < inputCount; position++) {
+        float64[] row = [];
+        for (int slot = 0; slot < slotCount; slot++) {
+            row.add(scale * dotProduct(keys[position], queries[slot]));
+        }
+        scores.add(row);
+    }
+    return scores;
+}
+
+// The share of every competitor at every position.
+//
+// The overlaps hold one number for every position and every competitor. The
+// result holds the same shape, and the shares of one position add up to one.
+//
+// The competitors are the things that compete for a position. In the plain
+// grouping they are the slots. In a grouping with several heads they are the
+// slots of one head, or the slots and the heads together.
+//
+// This is the share before the small number is added and before the shares
+// are spread over the positions.
+public float64[][] competitionShares(float64[][] overlaps) {
+    int positionCount = overlaps.length;
+    if (positionCount == 0) {
+        return [];
+    }
+    int competitorCount = overlaps[0].length;
+    float64[][] shares = [];
+    for (int position = 0; position < positionCount; position++) {
+        if (overlaps[position].length != competitorCount) {
+            throw new LengthException("the overlaps hold " + overlaps[position].length + " competitors at position " + position + " and " + competitorCount + " elsewhere");
+        }
+        shares.add(softmax(overlaps[position]));
+    }
+    return shares;
+}
+
+// The weight of every competitor over the positions.
+//
+// The shares are spread over the positions, so every competitor holds a
+// distribution over the positions. A small number is added to every share
+// before the total is taken, so a competitor that no position prefers still
+// holds a share instead of nothing.
+//
+// The result holds the same shape as the shares, and the weights of one
+// competitor add up to one.
+public float64[][] competitionWeights(float64[][] shares, float64 epsilon) {
+    if (epsilon <= 0.0) {
+        throw new ArgumentException("the competition needs a positive small number, not " + epsilon);
+    }
+    int positionCount = shares.length;
+    if (positionCount == 0) {
+        return [];
+    }
+    int competitorCount = shares[0].length;
+
+    float64[][] weights = [];
+    for (int position = 0; position < positionCount; position++) {
+        float64[] row = [];
+        for (int competitor = 0; competitor < competitorCount; competitor++) {
+            row.add(0.0);
+        }
+        weights.add(row);
+    }
+    for (int competitor = 0; competitor < competitorCount; competitor++) {
+        float64 total = 0.0;
+        for (int position = 0; position < positionCount; position++) {
+            if (shares[position].length != competitorCount) {
+                throw new LengthException("the shares hold " + shares[position].length + " competitors at position " + position + " and " + competitorCount + " elsewhere");
+            }
+            total += shares[position][competitor] + epsilon;
+        }
+        for (int position = 0; position < positionCount; position++) {
+            weights[position][competitor] = (shares[position][competitor] + epsilon) / total;
+        }
+    }
+    return weights;
+}
+
+// The shares and the weights of the slots over the positions.
+//
+// The result of the plain grouping is the two of them together: the shares
+// are the mask of the grouping and the weights are what the update of every
+// slot is built from.
+public float64[][] slotCompetitionWeights(float64[][] scores, float64 epsilon) {
+    return competitionWeights(competitionShares(scores), epsilon);
+}
+
+// The weighted mean of the values over the positions, one mean per slot.
+//
+// The values hold one vector per position, and the weights hold one number
+// for every position and every slot. The result holds one vector per slot.
+// The weights of one slot add up to one, so the result is a mean and not a
+// sum.
+public float64[][] slotWeightedMeans(float64[][] values, float64[][] weights) {
+    int inputCount = values.length;
+    if (weights.length != inputCount) {
+        throw new LengthException("the values hold " + inputCount + " positions and the weights hold " + weights.length);
+    }
+    if (inputCount == 0) {
+        return [];
+    }
+    int slotCount = weights[0].length;
+    int width = values[0].length;
+    for (int position = 0; position < inputCount; position++) {
+        if (weights[position].length != slotCount) {
+            throw new LengthException("the weights hold " + weights[position].length + " slots at position " + position + " and " + slotCount + " elsewhere");
+        }
+        if (values[position].length != width) {
+            throw new LengthException("the values hold " + values[position].length + " components at position " + position + " and " + width + " elsewhere");
+        }
+    }
+
+    float64[][] means = [];
+    for (int slot = 0; slot < slotCount; slot++) {
+        float64[] mean = [];
+        for (int component = 0; component < width; component++) {
+            mean.add(0.0);
+        }
+        means.add(mean);
+    }
+    for (int position = 0; position < inputCount; position++) {
+        for (int slot = 0; slot < slotCount; slot++) {
+            float64 weight = weights[position][slot];
+            if (weight == 0.0) {
+                continue;
+            }
+            for (int component = 0; component < width; component++) {
+                means[slot][component] += weight * values[position][component];
+            }
+        }
+    }
+    return means;
+}
+
+// The share of every slot at one position.
+//
+// The weights hold one number for every position and every slot. The result
+// holds the share of every slot at that position, and the shares add up to
+// one.
+public float64[] slotSharesAt(float64[][] weights, int position) {
+    if (position < 0 || position >= weights.length) {
+        throw new ArgumentException("the weights hold " + weights.length + " positions, so the position " + position + " is not one of them");
+    }
+    float64[] shares = [];
+    float64 total = 0.0;
+    for (int slot = 0; slot < weights[position].length; slot++) {
+        shares.add(weights[position][slot]);
+        total += weights[position][slot];
+    }
+    if (total == 0.0) {
+        return shares;
+    }
+    for (int slot = 0; slot < shares.length; slot++) {
+        shares[slot] = shares[slot] / total;
+    }
+    return shares;
+}

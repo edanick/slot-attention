@@ -1,0 +1,107 @@
+mod export slot_initialization;
+
+import * from math;
+
+import * from ndarray;
+
+import { ArgumentException, LengthException } from exception;
+
+// The parameters that draw the first slots.
+//
+// The slots start as a random draw around a mean, and the width of that draw
+// is learned beside the mean. The width is held as its logarithm, so the
+// learned number may be negative while the width it describes stays
+// positive.
+//
+// One mean and one width serve every slot. The draw is the only thing that
+// tells the slots apart before the grouping begins; the grouping pulls them
+// apart afterwards.
+public class SlotInitialization {
+    private prop float64[] mean;
+    private prop float64[] logDeviation;
+
+    construct(int size, float64 meanValue = 0.0, float64 logDeviationValue = 0.0) {
+        if (size <= 0) {
+            throw new ArgumentException("the initialization of the slots needs at least one component, not " + size);
+        }
+        this.mean = [];
+        this.logDeviation = [];
+        for (int index = 0; index < size; index++) {
+            this.mean.add(meanValue);
+            this.logDeviation.add(logDeviationValue);
+        }
+    }
+
+    // The number of components of a slot.
+    public int size() {
+        return this.mean.length;
+    }
+
+    // The mean of the draw.
+    public float64[] meanValues() {
+        float64[] values = [];
+        for (int index = 0; index < this.mean.length; index++) {
+            values.add(this.mean[index]);
+        }
+        return values;
+    }
+
+    // The logarithm of the width of the draw.
+    public float64[] logDeviationValues() {
+        float64[] values = [];
+        for (int index = 0; index < this.logDeviation.length; index++) {
+            values.add(this.logDeviation[index]);
+        }
+        return values;
+    }
+
+    // The width of the draw: the exponential of the learned logarithm.
+    public float64[] deviationValues() {
+        float64[] values = [];
+        for (int index = 0; index < this.logDeviation.length; index++) {
+            values.add(math.exp(this.logDeviation[index]));
+        }
+        return values;
+    }
+
+    // The mean of the draw, one entry per component.
+    public void setMean(float64[] values) {
+        this.requireWidth(values, "the mean of the initialization");
+        this.mean = values;
+    }
+
+    // The logarithm of the width of the draw, one entry per component.
+    public void setLogDeviation(float64[] values) {
+        this.requireWidth(values, "the logarithm of the deviation of the initialization");
+        this.logDeviation = values;
+    }
+
+    // The first slots: the mean plus the width times a normal draw.
+    //
+    // The result holds one vector per slot, and every vector holds as many
+    // components as the initialization was built for.
+    public float64[][] draw(int slotCount, RandomSource random) {
+        if (slotCount <= 0) {
+            throw new ArgumentException("the initialization of the slots needs at least one slot, not " + slotCount);
+        }
+        if (random == null) {
+            throw new ArgumentException("the initialization of the slots needs a random source to draw from");
+        }
+        float64[] widths = this.deviationValues();
+        float64[][] slots = [];
+        for (int slot = 0; slot < slotCount; slot++) {
+            float64[] vector = [];
+            for (int component = 0; component < this.mean.length; component++) {
+                vector.add(this.mean[component] + widths[component] * random.nextGaussian());
+            }
+            slots.add(vector);
+        }
+        return slots;
+    }
+
+    private void requireWidth(float64[] values, string description) {
+        if (values.length != this.mean.length) {
+            throw new LengthException(description + " holds " + values.length + " components and the initialization holds " + this.mean.length);
+        }
+    }
+}

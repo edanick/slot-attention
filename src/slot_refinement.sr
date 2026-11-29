@@ -1,0 +1,102 @@
+mod export slot_refinement;
+
+import * from ndarray;
+
+import * from normalization;
+import * from perceptron;
+
+import * from state;
+import * from recurrent_layer;
+
+import { ArgumentException, LengthException } from exception;
+
+// The refinement of the slots.
+//
+// One round of the grouping gives every slot an update: the weighted mean of
+// the values over the positions that slot won. The refinement turns that
+// update into the next slot.
+//
+// The update enters a gated recurrent cell together with the slot the round
+// started from, so the cell decides how much of the update the slot takes
+// and how much of the slot it keeps. The answer of the cell is then
+// corrected by a small perceptron, which reads the normalized answer and
+// adds its own answer to it.
+//
+// The correction is what lets a slot describe something that a weighted mean
+// cannot express on its own.
+//
+// The cell is the shared recurrent cell of the recurrent-network bundle, and
+// the perceptron is the shared layer of the perceptron bundle. This bundle
+// owns the order of the two steps and nothing else.
+public float64[][] refineSlots(
+    float64[][] previousSlots,
+    float64[][] updates,
+    RecurrentLayer updateCell,
+    LayerNormalization updateNormalization,
+    PerceptronLayer[] residualLayers) {
+
+    int slotCount = previousSlots.length;
+    if (updates.length != slotCount) {
+        throw new LengthException("the slots hold " + slotCount + " vectors and the updates hold " + updates.length);
+    }
+    if (slotCount == 0) {
+        return [];
+    }
+    int width = previousSlots[0].length;
+    for (int slot = 0; slot < slotCount; slot++) {
+        if (previousSlots[slot].length != width) {
+            throw new LengthException("the slots hold " + previousSlots[slot].length + " components at slot " + slot + " and " + width + " elsewhere");
+        }
+        if (updates[slot].length != width) {
+            throw new LengthException("the updates hold " + updates[slot].length + " components at slot " + slot + " and " + width + " elsewhere");
+        }
+    }
+
+    RecurrentState state = new RecurrentState(rowsAsMatrix(previousSlots), null);
+    RecurrentState answered = updateCell.step(rowsAsMatrix(updates), state);
+    float64[][] slots = matrixAsRows(answered.hidden());
+
+    // The correction of the answer of the cell.
+    for (int slot = 0; slot < slotCount; slot++) {
+        float64[] current = updateNormalization.apply(slots[slot]);
+        for (int index = 0; index < residualLayers.length; index++) {
+            current = residualLayers[index].apply(current);
+        }
+        for (int component = 0; component < current.length && component < width; component++) {
+            slots[slot][component] += current[component];
+        }
+    }
+    return slots;
+}
+
+// The rows of a table, gathered into a matrix.
+//
+// The matrix holds one row for every row of the table and one column for
+// every component. A row that is shorter than the first one leaves the rest
+// of its row at zero.
+private Matrix rowsAsMatrix(float64[][] rows) {
+    int count = rows.length;
+    int width = 0;
+    if (count > 0) {
+        width = rows[0].length;
+    }
+    Matrix matrix = new Matrix(count, width);
+    for (int row = 0; row < count; row++) {
+        for (int column = 0; column < width && column < rows[row].length; column++) {
+            matrix.set(row, column, rows[row][column]);
+        }
+    }
+    return matrix;
+}
+
+// The rows of a matrix, gathered into a table.
+//
+// The result holds one vector per row of the matrix, and every vector holds
+// as many components as the matrix has columns.
+private float64[][] matrixAsRows(Matrix matrix) {
+    float64[][] rows = [];
+    for (int row = 0; row < matrix.rows(); row++) {
+        rows.add(matrix.rowValues(row));
+    }
+    return rows;
+}

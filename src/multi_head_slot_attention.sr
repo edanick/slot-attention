@@ -1,0 +1,456 @@
+mod export multi_head_slot_attention;
+
+import * from math;
+
+import * from ndarray;
+
+import * from activation;
+import * from affine;
+import * from initialization;
+import * from normalization;
+import * from perceptron;
+
+import * from cell;
+import * from state;
+import * from recurrent_layer;
+
+import * from slot_initialization;
+import * from slot_competition;
+import * from slot_refinement;
+import * from slot_attention;
+
+import { ArgumentException, LengthException } from exception;
+
+// The ways the heads of a grouping can compete.
+//
+// The heads of a grouping hold parts of a slot, and every head competes for
+// the positions on its own. The two ways differ in who competes with whom.
+enum HeadCompetitionKind {
+    // Every head competes on its own. A position is shared out among the
+    // slots of that head, and the heads do not see each other.
+    Separate,
+    // The heads and the slots compete together. A position is shared out
+    // among every slot of every head, so a head that matches a position
+    // well takes it from the other heads as well.
+    Joint
+}
+
+// The grouping with the competition running in several heads.
+//
+// The single-head form compares a whole slot with a whole key. The
+// multi-head form cuts the slot into heads and compares every head with the
+// head of the key that belongs to it, so the slots compete over parts of
+// themselves rather than over all of themselves.
+//
+// The heads are cut from the projected queries, keys and values, and the
+// widths of the heads add up to the width of the projections. The updates of
+// the heads are joined again and projected back to the width of a slot, so
+// the refinement of the slots is the same refinement the single-head form
+// uses.
+//
+// The competition of every head is the competition of the single-head form,
+// over the head's own width. The factor the overlaps are scaled by therefore
+// follows the width of one head and not the width of a slot.
+//
+// The heads may compete separately or together; see `HeadCompetitionKind`.
+public class MultiHeadSlotAttention {
+    private prop int slotCount;
+    private prop int slotSize;
+    private prop int headCount;
+    private prop int headSize;
+    private prop int innerSize;
+    private prop int iterationCount;
+    private prop int hiddenSize;
+    private prop float64 epsilon;
+    private prop float64 scale;
+    private prop HeadCompetitionKind competition;
+    private prop SlotInitialization initialization;
+    private prop AffineLayer queryProjection;
+    private prop AffineLayer keyProjection;
+    private prop AffineLayer valueProjection;
+    private prop AffineLayer combineProjection;
+    private prop LayerNormalization inputNormalization;
+    private prop LayerNormalization slotNormalization;
+    private prop LayerNormalization updateNormalization;
+    private prop RecurrentLayer updateCell;
+    private prop PerceptronLayer[] residualLayers;
+
+    construct(int slotCount, int slotSize, int headCount, int headSize, int iterationCount, int hiddenSize, float64 epsilon = 1e-8) {
+        this.slotCount = slotCount;
+        this.slotSize = slotSize;
+        this.headCount = headCount;
+        this.headSize = headSize;
+        this.innerSize = headCount * headSize;
+        this.iterationCount = iterationCount;
+        this.hiddenSize = hiddenSize;
+        this.epsilon = epsilon;
+        this.scale = math.pow(float64(headSize), -0.5);
+        this.competition = HeadCompetitionKind.Separate;
+        this.initialization = new SlotInitialization(slotSize);
+        this.queryProjection = new AffineLayer(slotSize, this.innerSize);
+        this.keyProjection = new AffineLayer(slotSize, this.innerSize);
+        this.valueProjection = new AffineLayer(slotSize, this.innerSize);
+        this.combineProjection = new AffineLayer(this.innerSize, slotSize);
+        this.inputNormalization = new LayerNormalization(slotSize);
+        this.slotNormalization = new LayerNormalization(slotSize);
+        this.updateNormalization = new LayerNormalization(slotSize);
+        this.updateCell = new RecurrentLayer(slotSize, slotSize, CellKind.Update);
+        this.residualLayers = [];
+        this.residualLayers.add(new PerceptronLayer(slotSize, this.hiddenSize, ScalarActivation.Relu));
+        this.residualLayers.add(new PerceptronLayer(this.hiddenSize, slotSize, ScalarActivation.Identity));
+    }
+
+    // The number of slots the grouping answers.
+    public int slotCount() {
+        return this.slotCount;
+    }
+
+    // The number of components of a slot.
+    public int slotSize() {
+        return this.slotSize;
+    }
+
+    // The number of heads the competition runs in.
+    public int headCount() {
+        return this.headCount;
+    }
+
+    // The number of components of one head.
+    public int headSize() {
+        return this.headSize;
+    }
+
+    // The width of the projections, which is the width of every head added
+    // up.
+    public int innerSize() {
+        return this.innerSize;
+    }
+
+    // The number of rounds the grouping runs.
+    public int iterationCount() {
+        return this.iterationCount;
+    }
+
+    // The small number the competition adds to every share.
+    public float64 epsilon() {
+        return this.epsilon;
+    }
+
+    // The factor the overlaps are scaled by.
+    public float64 scale() {
+        return this.scale;
+    }
+
+    // The way the heads compete with each other.
+    public HeadCompetitionKind competition() {
+        return this.competition;
+    }
+
+    // The way the heads compete with each other.
+    public void setCompetition(HeadCompetitionKind kind) {
+        this.competition = kind;
+    }
+
+    // The parameters that draw the first slots.
+    public SlotInitialization initialization() {
+        return this.initialization;
+    }
+
+    // The transform that turns the slots into queries.
+    public AffineLayer queryProjection() {
+        return this.queryProjection;
+    }
+
+    // The transform that turns the inputs into keys.
+    public AffineLayer keyProjection() {
+        return this.keyProjection;
+    }
+
+    // The transform that turns the inputs into values.
+    public AffineLayer valueProjection() {
+        return this.valueProjection;
+    }
+
+    // The transform that joins the heads and brings them back to the width of
+    // a slot.
+    public AffineLayer combineProjection() {
+        return this.combineProjection;
+    }
+
+    // The normalization of the inputs.
+    public LayerNormalization inputNormalization() {
+        return this.inputNormalization;
+    }
+
+    // The normalization of the slots, taken before every round.
+    public LayerNormalization slotNormalization() {
+        return this.slotNormalization;
+    }
+
+    // The normalization of the slots, taken before the correction.
+    public LayerNormalization updateNormalization() {
+        return this.updateNormalization;
+    }
+
+    // The gated recurrent cell that refines the slots.
+    public RecurrentLayer updateCell() {
+        return this.updateCell;
+    }
+
+    // The layers of the correction.
+    public PerceptronLayer[] residualLayers() {
+        return this.residualLayers;
+    }
+
+    // The grouping of the inputs into slots.
+    //
+    // The result holds the slots, the shares of the last round and the
+    // weights of the last round. Every head has its own shares, and the
+    // result holds the mean of the heads, so the shares of one position add
+    // up to one over the slots.
+    public SlotGrouping group(float64[][] inputs, RandomSource random) {
+        if (inputs.length == 0) {
+            throw new ArgumentException("a grouping needs at least one input, not none");
+        }
+        if (random == null) {
+            throw new ArgumentException("a grouping needs a random source to draw the first slots from");
+        }
+        if (this.slotCount <= 0) {
+            throw new ArgumentException("a grouping needs at least one slot, not " + this.slotCount);
+        }
+        if (this.slotSize <= 0) {
+            throw new ArgumentException("a grouping needs at least one component in a slot, not " + this.slotSize);
+        }
+        if (this.headCount <= 0) {
+            throw new ArgumentException("a grouping needs at least one head, not " + this.headCount);
+        }
+        if (this.headSize <= 0) {
+            throw new ArgumentException("a grouping needs at least one component in a head, not " + this.headSize);
+        }
+        if (this.iterationCount <= 0) {
+            throw new ArgumentException("a grouping needs at least one round, not " + this.iterationCount);
+        }
+        if (this.hiddenSize <= 0) {
+            throw new ArgumentException("a grouping needs a positive hidden width for its correction, not " + this.hiddenSize);
+        }
+        if (this.epsilon <= 0.0) {
+            throw new ArgumentException("the competition needs a positive small number, not " + this.epsilon);
+        }
+
+        int width = inputs[0].length;
+        if (width != this.slotSize) {
+            throw new LengthException("the inputs hold " + width + " components and the grouping takes " + this.slotSize);
+        }
+        for (int position = 0; position < inputs.length; position++) {
+            if (inputs[position].length != width) {
+                throw new LengthException("the inputs hold " + inputs[position].length + " components at position " + position + " and " + width + " elsewhere");
+            }
+        }
+
+        float64[][] normalizedInputs = [];
+        for (int position = 0; position < inputs.length; position++) {
+            normalizedInputs.add(this.inputNormalization.apply(inputs[position]));
+        }
+        float64[][] keys = this.keyProjection.applyBatch(normalizedInputs);
+        float64[][] values = this.valueProjection.applyBatch(normalizedInputs);
+
+        float64[][] slots = this.initialization.draw(this.slotCount, random);
+        float64[][] shares = [];
+        float64[][] weights = [];
+        for (int round = 0; round < this.iterationCount; round++) {
+            float64[][] previousSlots = slots;
+
+            float64[][] normalizedSlots = [];
+            for (int slot = 0; slot < this.slotCount; slot++) {
+                normalizedSlots.add(this.slotNormalization.apply(previousSlots[slot]));
+            }
+            float64[][] queries = this.queryProjection.applyBatch(normalizedSlots);
+
+            // The overlaps of every head, gathered into one row per position.
+            // The column of a slot of a head is head * slotCount + slot.
+            int positionCount = inputs.length;
+            float64[][] combined = zeroTable(positionCount, this.headCount * this.slotCount);
+            for (int head = 0; head < this.headCount; head++) {
+                float64[][] headScores = slotScores(
+                    cutComponents(keys, head * this.headSize, this.headSize),
+                    cutComponents(queries, head * this.headSize, this.headSize),
+                    this.scale);
+                for (int position = 0; position < positionCount; position++) {
+                    float64[] line = headScores[position];
+                    for (int slot = 0; slot < this.slotCount; slot++) {
+                        combined[position][head * this.slotCount + slot] = line[slot];
+                    }
+                }
+            }
+
+            float64[][] allShares = [];
+            float64[][] allWeights = [];
+            if (this.competition == HeadCompetitionKind.Joint) {
+                allShares = competitionShares(combined);
+                allWeights = competitionWeights(allShares, this.epsilon);
+            }
+
+            float64[][] shareTotal = zeroTable(positionCount, this.slotCount);
+            float64[][] weightTotal = zeroTable(positionCount, this.slotCount);
+            float64[][] merged = zeroTable(this.slotCount, this.innerSize);
+
+            for (int head = 0; head < this.headCount; head++) {
+                float64[][] headShares = [];
+                float64[][] headWeights = [];
+                if (this.competition == HeadCompetitionKind.Joint) {
+                    headShares = renormalizeRows(cutColumns(allShares, head * this.slotCount, this.slotCount));
+                    headWeights = cutColumns(allWeights, head * this.slotCount, this.slotCount);
+                } else {
+                    float64[][] headOverlaps = cutColumns(combined, head * this.slotCount, this.slotCount);
+                    headShares = competitionShares(headOverlaps);
+                    headWeights = competitionWeights(headShares, this.epsilon);
+                }
+                for (int position = 0; position < positionCount; position++) {
+                    float64[] shareLine = headShares[position];
+                    float64[] weightLine = headWeights[position];
+                    for (int slot = 0; slot < this.slotCount; slot++) {
+                        shareTotal[position][slot] = shareTotal[position][slot] + shareLine[slot];
+                        weightTotal[position][slot] = weightTotal[position][slot] + weightLine[slot];
+                    }
+                }
+                float64[][] headUpdates = slotWeightedMeans(cutComponents(values, head * this.headSize, this.headSize), headWeights);
+                for (int slot = 0; slot < this.slotCount; slot++) {
+                    float64[] updateLine = headUpdates[slot];
+                    for (int component = 0; component < this.headSize; component++) {
+                        merged[slot][head * this.headSize + component] = updateLine[component];
+                    }
+                }
+            }
+
+            float64[][] updates = this.combineProjection.applyBatch(merged);
+            shares = scaleTable(shareTotal, float64(this.headCount));
+            weights = scaleTable(weightTotal, float64(this.headCount));
+            slots = refineSlots(previousSlots, updates, this.updateCell, this.updateNormalization, this.residualLayers);
+        }
+        return new SlotGrouping(slots, shares, weights);
+    }
+}
+
+// The slice of every vector of a table.
+//
+// The slice starts at the given component and holds the given number of
+// components. A vector that is too short gives the components it has.
+private float64[][] cutComponents(float64[][] vectors, int start, int width) {
+    float64[][] slices = [];
+    for (int index = 0; index < vectors.length; index++) {
+        float64[] slice = [];
+        for (int component = 0; component < width; component++) {
+            int position = start + component;
+            if (position < vectors[index].length) {
+                slice.add(vectors[index][position]);
+            } else {
+                slice.add(0.0);
+            }
+        }
+        slices.add(slice);
+    }
+    return slices;
+}
+
+// The slice of every row of a table.
+//
+// The slice starts at the given column and holds the given number of
+// columns. A row that is too short gives the columns it has.
+private float64[][] cutColumns(float64[][] rows, int start, int width) {
+    float64[][] slices = [];
+    for (int index = 0; index < rows.length; index++) {
+        float64[] slice = [];
+        for (int column = 0; column < width; column++) {
+            int position = start + column;
+            if (position < rows[index].length) {
+                slice.add(rows[index][position]);
+            } else {
+                slice.add(0.0);
+            }
+        }
+        slices.add(slice);
+    }
+    return slices;
+}
+
+// A table of zeros.
+//
+// The table holds one row per row and one column per column, and every entry
+// is zero.
+private float64[][] zeroTable(int rowCount, int columnCount) {
+    float64[][] table = [];
+    for (int row = 0; row < rowCount; row++) {
+        float64[] line = [];
+        for (int column = 0; column < columnCount; column++) {
+            line.add(0.0);
+        }
+        table.add(line);
+    }
+    return table;
+}
+
+// A table divided by the same number, entry by entry.
+private float64[][] scaleTable(float64[][] table, float64 divisor) {
+    float64[][] scaled = [];
+    for (int row = 0; row < table.length; row++) {
+        float64[] line = [];
+        float64[] source = table[row];
+        for (int column = 0; column < source.length; column++) {
+            line.add(source[column] / divisor);
+        }
+        scaled.add(line);
+    }
+    return scaled;
+}
+
+// The rows of a table, each one divided by its own total.
+//
+// A row whose total is zero is left alone.
+private float64[][] renormalizeRows(float64[][] rows) {
+    float64[][] result = [];
+    for (int index = 0; index < rows.length; index++) {
+        float64 total = 0.0;
+        for (int column = 0; column < rows[index].length; column++) {
+            total += rows[index][column];
+        }
+        float64[] row = [];
+        if (total == 0.0) {
+            for (int column = 0; column < rows[index].length; column++) {
+                row.add(rows[index][column]);
+            }
+        } else {
+            for (int column = 0; column < rows[index].length; column++) {
+                row.add(rows[index][column] / total);
+            }
+        }
+        result.add(row);
+    }
+    return result;
+}
+
+// A grouping with several heads whose parameters are drawn from a random
+// source.
+//
+// The transforms are drawn over the range that the variance-preserving rule
+// prescribes. The cell that refines the slots draws its weights over one
+// over the square root of the width of a slot, and its biases stay at zero.
+public MultiHeadSlotAttention seededMultiHeadSlotAttention(int slotCount, int slotSize, int headCount, int headSize, int iterationCount, int hiddenSize, RandomSource random, float64 epsilon = 1e-8) {
+    if (random == null) {
+        throw new ArgumentException("a seeded grouping needs a random source to draw from");
+    }
+    MultiHeadSlotAttention attention = new MultiHeadSlotAttention(slotCount, slotSize, headCount, headSize, iterationCount, hiddenSize, epsilon);
+
+    initializeWeights(attention.queryProjection(), WeightInitialization.XavierUniform, random, 1.0);
+    initializeWeights(attention.keyProjection(), WeightInitialization.XavierUniform, random, 1.0);
+    initializeWeights(attention.valueProjection(), WeightInitialization.XavierUniform, random, 1.0);
+    initializeWeights(attention.combineProjection(), WeightInitialization.XavierUniform, random, 1.0);
+
+    for (int index = 0; index < attention.residualLayers().length; index++) {
+        initializeWeights(attention.residualLayers()[index].transform(), WeightInitialization.XavierUniform, random, 1.0);
+    }
+
+    applySeededUpdateCell(attention.updateCell(), slotSize, random);
+    applySeededInitialization(attention.initialization(), slotSize, random);
+
+    return attention;
+}

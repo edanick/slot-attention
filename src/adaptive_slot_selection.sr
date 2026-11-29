@@ -1,0 +1,170 @@
+mod export adaptive_slot_selection;
+
+import * from math;
+
+import * from ndarray;
+
+import * from affine;
+import * from initialization;
+
+import { ArgumentException, LengthException } from exception;
+
+// The smallest number a uniform draw may answer, so that the logarithm of
+// the draw is a number and not an endless one.
+const float64 smallestDraw = 1e-20;
+
+// The decision to keep a slot.
+//
+// A slot that describes nothing should not take part in the decoding. The
+// decision is read from the slot itself: two numbers per slot, one for
+// keeping the slot and one for dropping it, and the bigger of the two
+// decides.
+//
+// The decision is drawn rather than taken, so that a caller that learns the
+// decision sees a sample and not a fixed answer. The draw adds a noise to
+// the two numbers before the comparison, and the noise is the Gumbel noise:
+// the logarithm of the logarithm of a uniform draw. The noise follows the
+// numbers, so a slot with a clear answer keeps that answer, and it changes
+// from one draw to the next, so two slots with the same numbers do not
+// always get the same answer.
+//
+// The temperature divides the numbers before the noise is added. A small
+// temperature makes the decision sharp, and a large one makes it close to
+// even.
+public class SlotSelection {
+    private prop AffineLayer keepProjection;
+    private prop float64 temperature;
+
+    construct(int slotSize, float64 temperature = 1.0) {
+        if (slotSize <= 0) {
+            throw new ArgumentException("the decision to keep a slot needs at least one component in a slot, not " + slotSize);
+        }
+        if (temperature <= 0.0) {
+            throw new ArgumentException("the decision to keep a slot needs a positive temperature, not " + temperature);
+        }
+        this.keepProjection = new AffineLayer(slotSize, 2);
+        this.temperature = temperature;
+    }
+
+    // The temperature that divides the numbers of the decision.
+    public float64 temperature() {
+        return this.temperature;
+    }
+
+    // The temperature that divides the numbers of the decision.
+    public void setTemperature(float64 value) {
+        if (value <= 0.0) {
+            throw new ArgumentException("the decision to keep a slot needs a positive temperature, not " + value);
+        }
+        this.temperature = value;
+    }
+
+    // The transform that reads the decision from the slots.
+    public AffineLayer keepProjection() {
+        return this.keepProjection;
+    }
+
+    // The two numbers of every slot.
+    //
+    // The first number is the score of dropping the slot and the second is
+    // the score of keeping it.
+    public float64[][] keepScores(float64[][] slots) {
+        int slotCount = slots.length;
+        if (slotCount == 0) {
+            return [];
+        }
+        int width = slots[0].length;
+        if (width != this.keepProjection.inputSize()) {
+            throw new LengthException("the slots hold " + width + " components and the decision reads " + this.keepProjection.inputSize());
+        }
+        for (int slot = 0; slot < slotCount; slot++) {
+            if (slots[slot].length != width) {
+                throw new LengthException("the slots hold " + slots[slot].length + " components at slot " + slot + " and " + width + " elsewhere");
+            }
+        }
+        return this.keepProjection.applyBatch(slots);
+    }
+
+    // The share of keeping for every slot.
+    //
+    // The share is one when the slot is kept for certain and zero when it is
+    // dropped for certain.
+    public float64[] keepProbabilities(float64[][] slots) {
+        float64[][] scores = this.keepScores(slots);
+        float64[] probabilities = [];
+        for (int slot = 0; slot < scores.length; slot++) {
+            float64[] scaled = [];
+            scaled.add(scores[slot][0] / this.temperature);
+            scaled.add(scores[slot][1] / this.temperature);
+            float64[] shares = softmax(scaled);
+            probabilities.add(shares[1]);
+        }
+        return probabilities;
+    }
+
+    // The decision for every slot.
+    //
+    // The result holds one for a slot that is kept and zero for a slot that
+    // is dropped.
+    public float64[] sampleKeepFlags(float64[][] slots, RandomSource random) {
+        if (random == null) {
+            throw new ArgumentException("the decision to keep a slot needs a random source to draw from");
+        }
+        float64[][] scores = this.keepScores(slots);
+        float64[] flags = [];
+        for (int slot = 0; slot < scores.length; slot++) {
+            float64[] noised = [];
+            for (int column = 0; column < 2; column++) {
+                noised.add(scores[slot][column] / this.temperature + gumbelNoise(random));
+            }
+            if (noised[1] > noised[0]) {
+                flags.add(1.0);
+            } else {
+                flags.add(0.0);
+            }
+        }
+        return flags;
+    }
+
+    // The slots that were kept.
+    //
+    // The result holds one vector per kept slot, and it holds them in the
+    // order they had.
+    public float64[][] selectSlots(float64[][] slots, RandomSource random) {
+        float64[] flags = this.sampleKeepFlags(slots, random);
+        float64[][] kept = [];
+        for (int slot = 0; slot < slots.length; slot++) {
+            if (flags[slot] == 0.0) {
+                continue;
+            }
+            kept.add(slots[slot]);
+        }
+        return kept;
+    }
+}
+
+// The Gumbel noise of one draw.
+//
+// The noise is the logarithm of the logarithm of a uniform draw, taken with
+// its sign turned around. The draw is kept away from zero, so the logarithm
+// is always a number.
+public float64 gumbelNoise(RandomSource random) {
+    float64 draw = random.next();
+    if (draw < smallestDraw) {
+        draw = smallestDraw;
+    }
+    return -math.log(-math.log(draw));
+}
+
+// A decision to keep a slot whose parameters are drawn from a random source.
+//
+// The transform that reads the decision is drawn over the range that the
+// variance-preserving rule prescribes.
+public SlotSelection seededSlotSelection(int slotSize, RandomSource random, float64 temperature = 1.0) {
+    if (random == null) {
+        throw new ArgumentException("a seeded decision to keep a slot needs a random source to draw from");
+    }
+    SlotSelection selection = new SlotSelection(slotSize, temperature);
+    initializeWeights(selection.keepProjection(), WeightInitialization.XavierUniform, random, 1.0);
+    return selection;
+}

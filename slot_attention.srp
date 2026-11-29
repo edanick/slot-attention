@@ -1,0 +1,18 @@
+{
+    "name": "slot_attention",
+    "version": "0.1.0",
+    "description": "Slot attention: the competition between slots over the inputs, the refinement of the slots, the grouping with several heads, the decoding of the slots and the decision to keep a slot",
+    "author": "Silver",
+    "copyright": "Copyright 2026",
+    "type": "quicksilver",
+    "entry": "src/slot_attention.sr",
+    "sources": [
+        "src"
+    ],
+    "imports": [
+        "deps/ndarray.qs",
+        "deps/mlp.qs",
+        "deps/rnn.qs"
+    ],
+    "output": "slot_attention.qs"
+}

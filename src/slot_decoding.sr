@@ -1,0 +1,185 @@
+mod export slot_decoding;
+
+import * from ndarray;
+
+import { ArgumentException, LengthException } from exception;
+
+// The slots spread over a grid.
+//
+// The decoder of a grouping needs a description of every slot at every
+// position of a grid. The description of a slot is the same at every
+// position, so the grid holds one copy of it per position.
+//
+// The result holds one vector per position, and every vector holds the
+// components of every slot one after another. A decoder that wants the
+// description of one slot at one position asks for it by name.
+public class SlotGrid {
+    public prop float64[][] positions;
+
+    private prop int width;
+    private prop int height;
+    private prop int slotCount;
+    private prop int componentCount;
+
+    construct(float64[][] slots, int width, int height) {
+        if (width <= 0 || height <= 0) {
+            throw new ArgumentException("a grid needs a positive width and height, not " + width + " and " + height);
+        }
+        int count = slots.length;
+        int components = 0;
+        if (count > 0) {
+            components = slots[0].length;
+            for (int slot = 0; slot < count; slot++) {
+                if (slots[slot].length != components) {
+                    throw new LengthException("the slots hold " + slots[slot].length + " components at slot " + slot + " and " + components + " elsewhere");
+                }
+            }
+        }
+        this.width = width;
+        this.height = height;
+        this.slotCount = count;
+        this.componentCount = components;
+
+        int positionCount = width * height;
+        float64[][] grid = [];
+        for (int position = 0; position < positionCount; position++) {
+            float64[] line = [];
+            for (int slot = 0; slot < count; slot++) {
+                for (int component = 0; component < components; component++) {
+                    line.add(slots[slot][component]);
+                }
+            }
+            grid.add(line);
+        }
+        this.positions = grid;
+    }
+
+    // The width of the grid.
+    public int width() {
+        return this.width;
+    }
+
+    // The height of the grid.
+    public int height() {
+        return this.height;
+    }
+
+    // The number of positions of the grid.
+    public int positionCount() {
+        return this.width * this.height;
+    }
+
+    // The number of slots the grid holds.
+    public int slotCount() {
+        return this.slotCount;
+    }
+
+    // The number of components of one slot.
+    public int componentCount() {
+        return this.componentCount;
+    }
+
+    // The description of every slot at every position is the property
+    // `positions`: one vector per position, and every vector holds the
+    // components of every slot one after another.
+
+    // The description of one slot at one position.
+    public float64[] slotAt(int position, int slotIndex) {
+        if (position < 0 || position >= this.positions.length) {
+            throw new ArgumentException("the grid holds " + this.positions.length + " positions, so the position " + position + " is not one of them");
+        }
+        if (slotIndex < 0 || slotIndex >= this.slotCount) {
+            throw new ArgumentException("the grid holds " + this.slotCount + " slots, so the slot " + slotIndex + " is not one of them");
+        }
+        int start = slotIndex * this.componentCount;
+        float64[] description = [];
+        for (int component = 0; component < this.componentCount; component++) {
+            description.add(this.positions[position][start + component]);
+        }
+        return description;
+    }
+}
+
+// The masks of the slots, normalized over the slots.
+//
+// The masks hold one number for every slot and every position. The result
+// holds the same shape, and the masks of one position add up to one over the
+// slots.
+//
+// The normalization is taken over the slots and not over the positions, so
+// the masks of one position say how that position is shared out among the
+// slots.
+public float64[][] normalizeMasksOverSlots(float64[][] masks) {
+    int slotCount = masks.length;
+    if (slotCount == 0) {
+        return [];
+    }
+    int positionCount = masks[0].length;
+    for (int slot = 0; slot < slotCount; slot++) {
+        if (masks[slot].length != positionCount) {
+            throw new LengthException("the masks hold " + masks[slot].length + " positions at slot " + slot + " and " + positionCount + " elsewhere");
+        }
+    }
+    float64[][] normalized = [];
+    for (int slot = 0; slot < slotCount; slot++) {
+        float64[] row = [];
+        for (int position = 0; position < positionCount; position++) {
+            row.add(0.0);
+        }
+        normalized.add(row);
+    }
+    for (int position = 0; position < positionCount; position++) {
+        float64[] column = [];
+        for (int slot = 0; slot < slotCount; slot++) {
+            column.add(masks[slot][position]);
+        }
+        float64[] shares = softmax(column);
+        for (int slot = 0; slot < slotCount; slot++) {
+            normalized[slot][position] = shares[slot];
+        }
+    }
+    return normalized;
+}
+
+// The mixture of the reconstructions of the slots.
+//
+// The reconstructions hold one vector per slot, and every vector holds the
+// components of one position one after another. The masks hold one number
+// for every slot and every position. The answer holds the components of one
+// position one after another.
+//
+// The mixture is taken position by position, so a position that belongs to
+// one slot is answered by that slot alone.
+public float64[] combineSlotReconstructions(float64[][] reconstructions, float64[][] masks, int componentCount) {
+    if (componentCount <= 0) {
+        throw new ArgumentException("the mixture needs at least one component per position, not " + componentCount);
+    }
+    int slotCount = reconstructions.length;
+    if (masks.length != slotCount) {
+        throw new LengthException("the reconstructions hold " + slotCount + " slots and the masks hold " + masks.length);
+    }
+    if (slotCount == 0) {
+        return [];
+    }
+    int positionCount = masks[0].length;
+    for (int slot = 0; slot < slotCount; slot++) {
+        if (masks[slot].length != positionCount) {
+            throw new LengthException("the masks hold " + masks[slot].length + " positions at slot " + slot + " and " + positionCount + " elsewhere");
+        }
+        if (reconstructions[slot].length != positionCount * componentCount) {
+            throw new LengthException("the reconstruction of slot " + slot + " holds " + reconstructions[slot].length + " components and " + positionCount * componentCount + " were expected");
+        }
+    }
+
+    float64[] mixture = [];
+    for (int position = 0; position < positionCount; position++) {
+        for (int component = 0; component < componentCount; component++) {
+            float64 total = 0.0;
+            for (int slot = 0; slot < slotCount; slot++) {
+                total += masks[slot][position] * reconstructions[slot][position * componentCount + component];
+            }
+            mixture.add(total);
+        }
+    }
+    return mixture;
+}

@@ -1,0 +1,364 @@
+mod export slot_attention;
+
+import * from math;
+
+import * from ndarray;
+
+import * from activation;
+import * from affine;
+import * from initialization;
+import * from normalization;
+import * from perceptron;
+
+import * from cell;
+import * from state;
+import * from recurrent_layer;
+
+import * from slot_initialization;
+import * from slot_competition;
+import * from slot_refinement;
+
+import { ArgumentException, LengthException } from exception;
+
+// The grouping of a set of inputs into slots.
+//
+// The grouping takes a set of inputs - one vector per position - and answers
+// a set of slots, one vector per slot. Every slot describes one part of the
+// set, and the parts do not overlap: an input position belongs to the slot
+// that matched it best.
+//
+// The grouping runs in rounds. Every round puts the slots against the inputs
+// again and refines them by what they won. The rounds are what separate the
+// slots from each other; the first round only breaks the tie between slots
+// that started alike.
+//
+// One round holds three steps:
+//
+//   - the slots are normalized and turned into queries, and the inputs are
+//     turned into keys and values;
+//   - every position compares itself with every slot, and the comparisons
+//     become the shares of the slots over the positions;
+//   - the weighted mean of the values is the update of every slot, and the
+//     update refines the slot.
+//
+// The inputs are normalized once, before the rounds, and the keys and the
+// values are held for every round. The slots are normalized again in every
+// round, because the slots change while the rounds run.
+//
+// Two details of the order matter and are kept:
+//
+//   - the query is made from the normalized slot, but the recurrent cell
+//     reads the slot as it was before the normalization, so the cell sees
+//     the slot the previous round left behind;
+//   - the correction is added after the cell, and it runs in every round.
+//
+// The normalization of the inputs, the affine transforms and the recurrent
+// cell are the shared ones of the perceptron bundle and of the
+// recurrent-network bundle. This bundle owns the order of the steps and the
+// competition between the slots.
+public class SlotAttention {
+    private prop int slotCount;
+    private prop int slotSize;
+    private prop int iterationCount;
+    private prop int hiddenSize;
+    private prop float64 epsilon;
+    private prop float64 scale;
+    private prop SlotInitialization initialization;
+    private prop AffineLayer queryProjection;
+    private prop AffineLayer keyProjection;
+    private prop AffineLayer valueProjection;
+    private prop LayerNormalization inputNormalization;
+    private prop LayerNormalization slotNormalization;
+    private prop LayerNormalization updateNormalization;
+    private prop RecurrentLayer updateCell;
+    private prop PerceptronLayer[] residualLayers;
+
+    construct(int slotCount, int slotSize, int iterationCount, int hiddenSize, float64 epsilon = 1e-8) {
+        if (slotCount <= 0) {
+            throw new ArgumentException("a grouping needs at least one slot, not " + slotCount);
+        }
+        if (slotSize <= 0) {
+            throw new ArgumentException("a grouping needs at least one component in a slot, not " + slotSize);
+        }
+        if (iterationCount <= 0) {
+            throw new ArgumentException("a grouping needs at least one round, not " + iterationCount);
+        }
+        if (hiddenSize <= 0) {
+            throw new ArgumentException("a grouping needs a positive hidden width for its correction, not " + hiddenSize);
+        }
+        if (epsilon <= 0.0) {
+            throw new ArgumentException("the competition needs a positive small number, not " + epsilon);
+        }
+        this.slotCount = slotCount;
+        this.slotSize = slotSize;
+        this.iterationCount = iterationCount;
+        this.hiddenSize = hiddenSize > slotSize ? hiddenSize : slotSize;
+        this.epsilon = epsilon;
+        this.scale = math.pow(float64(slotSize), -0.5);
+        this.initialization = new SlotInitialization(slotSize);
+        this.queryProjection = new AffineLayer(slotSize, slotSize, false);
+        this.keyProjection = new AffineLayer(slotSize, slotSize, false);
+        this.valueProjection = new AffineLayer(slotSize, slotSize, false);
+        this.inputNormalization = new LayerNormalization(slotSize);
+        this.slotNormalization = new LayerNormalization(slotSize);
+        this.updateNormalization = new LayerNormalization(slotSize);
+        this.updateCell = new RecurrentLayer(slotSize, slotSize, CellKind.Update);
+        this.residualLayers = [];
+        this.residualLayers.add(new PerceptronLayer(slotSize, this.hiddenSize, ScalarActivation.Relu));
+        this.residualLayers.add(new PerceptronLayer(this.hiddenSize, slotSize, ScalarActivation.Identity));
+    }
+
+    // The number of slots the grouping answers.
+    public int slotCount() {
+        return this.slotCount;
+    }
+
+    // The number of components of a slot.
+    public int slotSize() {
+        return this.slotSize;
+    }
+
+    // The number of rounds the grouping runs.
+    public int iterationCount() {
+        return this.iterationCount;
+    }
+
+    // The hidden width of the correction.
+    public int hiddenSize() {
+        return this.hiddenSize;
+    }
+
+    // The small number the competition adds to every share.
+    public float64 epsilon() {
+        return this.epsilon;
+    }
+
+    // The factor the overlaps are scaled by.
+    public float64 scale() {
+        return this.scale;
+    }
+
+    // The parameters that draw the first slots.
+    public SlotInitialization initialization() {
+        return this.initialization;
+    }
+
+    // The transform that turns the slots into queries.
+    public AffineLayer queryProjection() {
+        return this.queryProjection;
+    }
+
+    // The transform that turns the inputs into keys.
+    public AffineLayer keyProjection() {
+        return this.keyProjection;
+    }
+
+    // The transform that turns the inputs into values.
+    public AffineLayer valueProjection() {
+        return this.valueProjection;
+    }
+
+    // The normalization of the inputs.
+    public LayerNormalization inputNormalization() {
+        return this.inputNormalization;
+    }
+
+    // The normalization of the slots, taken before every round.
+    public LayerNormalization slotNormalization() {
+        return this.slotNormalization;
+    }
+
+    // The normalization of the slots, taken before the correction.
+    public LayerNormalization updateNormalization() {
+        return this.updateNormalization;
+    }
+
+    // The gated recurrent cell that refines the slots.
+    public RecurrentLayer updateCell() {
+        return this.updateCell;
+    }
+
+    // The layers of the correction.
+    public PerceptronLayer[] residualLayers() {
+        return this.residualLayers;
+    }
+
+    // The grouping of the inputs into slots.
+    //
+    // The result holds the slots, the shares of the last round and the
+    // weights of the last round. The shares say how much every position
+    // belongs to every slot, and the weights say how much of every position
+    // every slot took.
+    public SlotGrouping group(float64[][] inputs, RandomSource random) {
+        if (inputs.length == 0) {
+            throw new ArgumentException("a grouping needs at least one input, not none");
+        }
+        if (random == null) {
+            throw new ArgumentException("a grouping needs a random source to draw the first slots from");
+        }
+        int width = inputs[0].length;
+        if (width != this.slotSize) {
+            throw new LengthException("the inputs hold " + width + " components and the grouping takes " + this.slotSize);
+        }
+        for (int position = 0; position < inputs.length; position++) {
+            if (inputs[position].length != width) {
+                throw new LengthException("the inputs hold " + inputs[position].length + " components at position " + position + " and " + width + " elsewhere");
+            }
+        }
+
+        float64[][] normalizedInputs = [];
+        for (int position = 0; position < inputs.length; position++) {
+            normalizedInputs.add(this.inputNormalization.apply(inputs[position]));
+        }
+        float64[][] keys = this.keyProjection.applyBatch(normalizedInputs);
+        float64[][] values = this.valueProjection.applyBatch(normalizedInputs);
+
+        float64[][] slots = this.initialization.draw(this.slotCount, random);
+        float64[][] shares = [];
+        float64[][] weights = [];
+        for (int round = 0; round < this.iterationCount; round++) {
+            float64[][] previousSlots = slots;
+
+            float64[][] normalizedSlots = [];
+            for (int slot = 0; slot < this.slotCount; slot++) {
+                normalizedSlots.add(this.slotNormalization.apply(previousSlots[slot]));
+            }
+            float64[][] queries = this.queryProjection.applyBatch(normalizedSlots);
+
+            float64[][] scores = slotScores(keys, queries, this.scale);
+            shares = competitionShares(scores);
+            weights = competitionWeights(shares, this.epsilon);
+            float64[][] updates = slotWeightedMeans(values, weights);
+
+            slots = refineSlots(previousSlots, updates, this.updateCell, this.updateNormalization, this.residualLayers);
+        }
+        return new SlotGrouping(slots, shares, weights);
+    }
+}
+
+// The answer of a grouping.
+//
+// The slots are the vectors the grouping answered. The shares say how much
+// every position belongs to every slot, and the weights say how much of
+// every position every slot took. The shares of one position add up to one,
+// and the weights of one slot add up to one.
+//
+// The three tables are published as properties and not as accessor methods.
+// A caller that reads a number out of a nested array it fetched from a
+// method reads the storage address of the row instead of the number, and
+// the property form does not have that fault.
+public class SlotGrouping {
+    public prop float64[][] slots;
+    public prop float64[][] shares;
+    public prop float64[][] weights;
+
+    construct(float64[][] slots, float64[][] shares, float64[][] weights) {
+        this.slots = slots;
+        this.shares = shares;
+        this.weights = weights;
+    }
+
+    // The number of slots.
+    public int slotCount() {
+        return this.slots.length;
+    }
+
+    // The number of positions the shares and the weights cover.
+    public int positionCount() {
+        return this.shares.length;
+    }
+
+    // The share of one slot at one position.
+    public float64 shareAt(int position, int slot) {
+        this.requirePosition(position);
+        this.requireSlot(slot, position);
+        return this.shares[position][slot];
+    }
+
+    // The weight of one slot over one position.
+    public float64 weightAt(int position, int slot) {
+        this.requirePosition(position);
+        this.requireSlot(slot, position);
+        return this.weights[position][slot];
+    }
+
+    private void requirePosition(int position) {
+        if (position < 0 || position >= this.shares.length) {
+            throw new ArgumentException("the shares hold " + this.shares.length + " positions, so the position " + position + " is not one of them");
+        }
+    }
+
+    private void requireSlot(int slot, int position) {
+        if (slot < 0 || slot >= this.shares[position].length) {
+            throw new ArgumentException("the shares hold " + this.shares[position].length + " slots at position " + position + ", so the slot " + slot + " is not one of them");
+        }
+    }
+}
+
+// A grouping whose parameters are drawn from a random source.
+//
+// The transforms of the queries, the keys and the values are drawn over the
+// range that the variance-preserving rule prescribes, and they hold no bias.
+// The layers of the correction are drawn over the same range.
+//
+// The cell that refines the slots draws its weights over one over the square
+// root of the width of a slot, and its biases stay at zero.
+//
+// The mean and the logarithm of the width of the first slots are drawn over
+// the range that the variance-preserving rule prescribes for one row and one
+// column, which is the range a draw of that shape is given. One mean and one
+// width serve every slot, so the slots start alike and the grouping is the
+// only thing that tells them apart.
+public SlotAttention seededSlotAttention(int slotCount, int slotSize, int iterationCount, int hiddenSize, RandomSource random, float64 epsilon = 1e-8) {
+    if (random == null) {
+        throw new ArgumentException("a seeded grouping needs a random source to draw from");
+    }
+    SlotAttention attention = new SlotAttention(slotCount, slotSize, iterationCount, hiddenSize, epsilon);
+
+    initializeWeights(attention.queryProjection(), WeightInitialization.XavierUniform, random, 1.0);
+    initializeWeights(attention.keyProjection(), WeightInitialization.XavierUniform, random, 1.0);
+    initializeWeights(attention.valueProjection(), WeightInitialization.XavierUniform, random, 1.0);
+
+    for (int index = 0; index < attention.residualLayers().length; index++) {
+        initializeWeights(attention.residualLayers()[index].transform(), WeightInitialization.XavierUniform, random, 1.0);
+    }
+
+    applySeededUpdateCell(attention.updateCell(), slotSize, random);
+    applySeededInitialization(attention.initialization(), slotSize, random);
+
+    return attention;
+}
+
+// The parameters of the cell that refines the slots, drawn from a random
+// source.
+//
+// The weights are drawn over one over the square root of the width of a slot,
+// and the biases stay at zero.
+public void applySeededUpdateCell(RecurrentLayer cell, int slotSize, RandomSource random) {
+    float64 cellSpread = 1.0 / math.sqrt(float64(slotSize));
+    RecurrentLayer drawn = seededLayer(slotSize, slotSize, CellKind.Update, random, cellSpread);
+    float64[] zeroBias = [];
+    for (int index = 0; index < drawn.gates() * slotSize; index++) {
+        zeroBias.add(0.0);
+    }
+    drawn.setInputBias(zeroBias);
+    drawn.setRecurrentBias(zeroBias);
+    cell.setInputWeights(drawn.inputWeights());
+    cell.setRecurrentWeights(drawn.recurrentWeights());
+}
+
+// The parameters that draw the first slots, drawn from a random source.
+//
+// The mean and the logarithm of the width are drawn over the range that the
+// variance-preserving rule prescribes for one row and one column.
+public void applySeededInitialization(SlotInitialization initialization, int slotSize, RandomSource random) {
+    float64 drawBound = math.sqrt(6.0 / float64(1 + slotSize));
+    float64[] mean = [];
+    float64[] logDeviation = [];
+    for (int index = 0; index < slotSize; index++) {
+        mean.add(random.nextUniform(-drawBound, drawBound));
+        logDeviation.add(random.nextUniform(-drawBound, drawBound));
+    }
+    initialization.setMean(mean);
+    initialization.setLogDeviation(logDeviation);
+}
