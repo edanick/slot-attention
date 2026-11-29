@@ -1,4 +1,4 @@
-# slot_attention
+# Slot Attention
 
 The slot-attention capability of the Silver numerical stack. It owns the
 grouping of a set of inputs into **slots** - a fixed number of vectors that
